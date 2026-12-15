@@ -30,6 +30,19 @@ def init_db() -> None:
         );
 
         CREATE INDEX IF NOT EXISTS idx_leads_phone ON leads(phone);
+                CREATE TABLE IF NOT EXISTS candidate_profiles (
+            phone TEXT PRIMARY KEY,
+            name TEXT,
+            interested_course TEXT,
+            education TEXT,
+            work_experience TEXT,
+            preferred_branch TEXT DEFAULT 'Borivali',
+            learning_mode TEXT,
+            joining_timeline TEXT,
+            lead_status TEXT NOT NULL DEFAULT 'New',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS conversations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -187,3 +200,87 @@ def get_stats() -> dict:
         opted = conn.execute("SELECT COUNT(*) n FROM leads WHERE opted_in=1").fetchone()["n"]
         messages = conn.execute("SELECT COUNT(*) n FROM conversations").fetchone()["n"]
     return {"leads": leads, "opted_in_leads": opted, "conversation_messages": messages}
+
+
+def get_candidate_profile(phone: str):
+    """Retrieve a candidate's qualification profile."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM candidate_profiles WHERE phone = ?",
+            (phone,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+
+
+def update_candidate_profile(
+    phone: str,
+    details: dict[str, Any],
+    lead_status: str | None = None,
+) -> None:
+    """Create or update candidate details and safely progress lead status."""
+
+    allowed_fields = {
+        "name",
+        "interested_course",
+        "education",
+        "work_experience",
+        "preferred_branch",
+        "learning_mode",
+        "joining_timeline",
+    }
+
+    details = {
+        key: value.strip() if isinstance(value, str) else value
+        for key, value in details.items()
+        if key in allowed_fields
+        and value is not None
+        and value != ""
+    }
+
+    now = utc_now()
+
+    status_priority = {
+        "New": 0,
+        "Interested": 1,
+        "Follow-up": 2,
+        "Hot": 3,
+    }
+
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT OR IGNORE INTO candidate_profiles
+            (phone, created_at, updated_at)
+            VALUES (?, ?, ?)
+        """, (phone, now, now))
+
+        row = conn.execute(
+            "SELECT lead_status FROM candidate_profiles WHERE phone = ?",
+            (phone,)
+        ).fetchone()
+
+        current_status = row["lead_status"] if row else "New"
+
+        updates = dict(details)
+
+        if lead_status in status_priority:
+            if status_priority[lead_status] >= status_priority.get(
+                current_status, 0
+            ):
+                updates["lead_status"] = lead_status
+
+        if updates:
+            set_clause = ", ".join(
+                f"{field} = ?" for field in updates
+            )
+
+            conn.execute(
+                f"""
+                UPDATE candidate_profiles
+                SET {set_clause}, updated_at = ?
+                WHERE phone = ?
+                """,
+                (*updates.values(), now, phone)
+            )
+
