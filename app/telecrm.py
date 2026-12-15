@@ -108,9 +108,20 @@ def search_telecrm_lead(phone: str) -> dict | None:
 
 
 def build_telecrm_fields(profile: dict) -> dict:
-    """Convert the local candidate profile into TeleCRM fields."""
+    """Convert a valid local candidate profile into TeleCRM fields."""
 
     fields = {}
+
+    def clean_value(value):
+        if not isinstance(value, str):
+            return None
+
+        value = value.strip()
+
+        if value.lower() in {"", "null", "none", "n/a", "na"}:
+            return None
+
+        return value
 
     field_mapping = {
         "name": "name",
@@ -119,55 +130,61 @@ def build_telecrm_fields(profile: dict) -> dict:
     }
 
     for source, destination in field_mapping.items():
-        value = profile.get(source)
+        value = clean_value(profile.get(source))
         if value:
             fields[destination] = value
 
     # Map exact education qualifications to broad categories.
-    education = profile.get("education") or ""
-    education = education.strip().lower()
+    education = clean_value(profile.get("education")) or ""
+    education_lower = education.lower()
 
-    if education:
-        if any(value in education for value in [
+    if education_lower:
+        if any(value in education_lower for value in [
             "m.com", "m.sc", "m.a", "m.tech", "mba", "mca",
             "master", "post graduate", "postgraduate"
         ]):
             fields["education_level_1_1"] = "post graduate"
 
-        elif any(value in education for value in [
+        elif any(value in education_lower for value in [
             "b.com", "b.sc", "b.a", "b.tech", "b.e",
-            "bachelor", "graduate"
+    "bachelor", "graduate", "graduation"
         ]):
             fields["education_level_1_1"] = "graduate"
 
-        elif "12th" in education or "higher secondary" in education:
+        elif "12th" in education_lower or "higher secondary" in education_lower:
             fields["education_level_1_1"] = "12th pass"
 
-        elif any(value in education for value in [
+        elif any(value in education_lower for value in [
             "currently studying", "pursuing", "student"
         ]):
             fields["education_level_1_1"] = "Currently studying"
 
     # Map preferred branch.
-    branch = profile.get("preferred_branch")
+    branch = clean_value(profile.get("preferred_branch"))
 
     valid_branches = {
         "Thane", "Dadar", "Andheri", "Kalyan",
         "Nerul", "Borivali", "Ghatkopar",
     }
 
-    if branch in valid_branches:
-        fields["preferred_branch"] = branch
+    if branch:
+        matching_branch = next(
+            (item for item in valid_branches if item.lower() == branch.lower()),
+            None
+        )
+        if matching_branch:
+            fields["preferred_branch"] = matching_branch
 
     # Map learning mode.
-    learning_mode = profile.get("learning_mode") or ""
-    learning_mode = learning_mode.strip().lower()
+    learning_mode = clean_value(profile.get("learning_mode"))
+    learning_mode = learning_mode.lower() if learning_mode else ""
 
     if learning_mode == "online":
         fields["mode"] = "Online"
 
     elif learning_mode in {
-        "classroom", "offline", "offline(classroom training)"
+        "classroom", "classroom training", "offline",
+        "offline(classroom training)"
     }:
         fields["mode"] = "Offline(classroom Training)"
 
@@ -179,15 +196,22 @@ def build_telecrm_fields(profile: dict) -> dict:
         "New": "Cold",
     }
 
-    lead_status = profile.get("lead_status")
+    lead_status = clean_value(profile.get("lead_status"))
 
-    if lead_status in status_mapping:
-        fields["lead_priority"] = status_mapping[lead_status]
+    if lead_status:
+        mapped_status = next(
+            (value for key, value in status_mapping.items()
+             if key.lower() == lead_status.lower()),
+            None
+        )
+        if mapped_status:
+            fields["lead_priority"] = mapped_status
 
     fields["lead_source"] = "Webhook"
     fields["platform"] = "WhatsApp"
 
     return fields
+
 
 
 

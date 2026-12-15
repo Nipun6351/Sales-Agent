@@ -1,6 +1,6 @@
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -58,7 +58,8 @@ def init_db() -> None:
         CREATE TABLE IF NOT EXISTS processed_messages (
             message_id TEXT PRIMARY KEY,
             phone TEXT,
-            processed_at TEXT NOT NULL
+            processed_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'processed'
         );
 
         CREATE TABLE IF NOT EXISTS outbound_log (
@@ -70,7 +71,27 @@ def init_db() -> None:
             response_json TEXT,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS outbound_messages (
+            incoming_message_id TEXT PRIMARY KEY,
+            phone TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            provider_message_id TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
         """)
+        columns = {
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(processed_messages)"
+            ).fetchall()
+        }
+
+        if "status" not in columns:
+            conn.execute("""
+                ALTER TABLE processed_messages
+                ADD COLUMN status TEXT NOT NULL DEFAULT 'processed'
+            """)
 
 def save_leads(leads: list[dict[str, Any]]) -> int:
     """Insert/update TeleCRM records. Returns number of records processed."""
@@ -172,17 +193,103 @@ def get_history(phone: str, limit: int = 12) -> list[dict[str, str]]:
         """, (phone, limit)).fetchall()
         return [{"role": r["role"], "content": r["message"]} for r in rows]
 
-def mark_message_processed(message_id: str, phone: str | None) -> bool:
-    """Returns False for duplicate webhook deliveries."""
-    try:
-        with get_connection() as conn:
-            conn.execute(
-                "INSERT INTO processed_messages(message_id, phone, processed_at) VALUES (?, ?, ?)",
-                (message_id, phone, utc_now())
+def claim_message_processing(message_id: str, phone: str | None) -> bool:
+    """Claim a new or retryable message for processing."""
+
+    now = utc_now()
+    stale_before = (
+        datetime.now(timezone.utc) - timedelta(minutes=5)
+    ).isoformat()
+
+    with get_connection() as conn:
+        cursor = conn.execute("""
+            INSERT INTO processed_messages
+                (message_id, phone, processed_at, status)
+            VALUES (?, ?, ?, 'processing')
+            ON CONFLICT(message_id) DO NOTHING
+        """, (message_id, phone, now))
+
+        if cursor.rowcount == 1:
+            return True
+
+        cursor = conn.execute("""
+            UPDATE processed_messages
+            SET phone = ?, processed_at = ?, status = 'processing'
+            WHERE message_id = ?
+              AND (
+                  status = 'failed'
+                  OR (
+                      status = 'processing'
+                      AND processed_at < ?
+                  )
+              )
+        """, (phone, now, message_id, stale_before))
+
+        return cursor.rowcount == 1
+
+
+def mark_message_completed(message_id: str) -> None:
+    """Mark a message as successfully processed and replied to."""
+
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE processed_messages
+            SET status = 'processed', processed_at = ?
+            WHERE message_id = ?
+        """, (utc_now(), message_id))
+
+
+def mark_message_failed(message_id: str) -> None:
+    """Allow a failed message to be retried."""
+
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE processed_messages
+            SET status = 'failed', processed_at = ?
+            WHERE message_id = ?
+        """, (utc_now(), message_id))
+
+def claim_outbound_message(incoming_message_id: str, phone: str) -> bool:
+    """Reserve one outbound reply for an incoming WhatsApp message."""
+
+    now = utc_now()
+
+    with get_connection() as conn:
+        cursor = conn.execute("""
+            INSERT INTO outbound_messages (
+                incoming_message_id,
+                phone,
+                status,
+                created_at,
+                updated_at
             )
-        return True
-    except sqlite3.IntegrityError:
-        return False
+            VALUES (?, ?, 'pending', ?, ?)
+            ON CONFLICT(incoming_message_id) DO NOTHING
+        """, (incoming_message_id, phone, now, now))
+
+        return cursor.rowcount == 1
+
+
+def update_outbound_message(
+    incoming_message_id: str,
+    status: str,
+    provider_message_id: str | None = None,
+) -> None:
+    """Update the status of an outbound message."""
+
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE outbound_messages
+            SET status = ?,
+                provider_message_id = COALESCE(?, provider_message_id),
+                updated_at = ?
+            WHERE incoming_message_id = ?
+        """, (
+            status,
+            provider_message_id,
+            utc_now(),
+            incoming_message_id,
+        ))
 
 def log_outbound(phone: str, message_type: str, status: str,
                  provider_message_id: str | None, response: dict) -> None:
@@ -231,13 +338,21 @@ def update_candidate_profile(
         "joining_timeline",
     }
 
-    details = {
-        key: value.strip() if isinstance(value, str) else value
-        for key, value in details.items()
-        if key in allowed_fields
-        and value is not None
-        and value != ""
-    }
+    cleaned_details = {}
+
+    for key, value in details.items():
+        if key not in allowed_fields or value is None:
+            continue
+
+        if isinstance(value, str):
+            value = value.strip()
+
+            if value.lower() in {"", "null", "none", "n/a"}:
+                continue
+
+        cleaned_details[key] = value
+
+    details = cleaned_details
 
     now = utc_now()
 

@@ -2,7 +2,7 @@ import logging
 import requests
 
 from app.config import settings
-from app.database import log_outbound
+from app.database import log_outbound, update_outbound_message
 
 logger = logging.getLogger(__name__)
 
@@ -14,11 +14,15 @@ def _headers() -> dict:
         "Content-Type": "application/json",
     }
 
-def send_text_message(to: str, text: str) -> dict:
+def send_text_message(
+    to: str,
+    text: str,
+    incoming_message_id: str | None = None,
+) -> dict:
     """
-    Sends a normal text reply. Use this for replies inside the 24-hour
-    customer service window after the user has messaged your business.
+    Sends a normal text reply and optionally tracks its outbound status.
     """
+
     payload = {
         "messaging_product": "whatsapp",
         "recipient_type": "individual",
@@ -26,21 +30,46 @@ def send_text_message(to: str, text: str) -> dict:
         "type": "text",
         "text": {"preview_url": False, "body": text},
     }
-    response = requests.post(
-        settings.whatsapp_graph_url, headers=_headers(), json=payload, timeout=30
-    )
+
+    if incoming_message_id:
+        update_outbound_message(incoming_message_id, "sending")
+
+    try:
+        response = requests.post(
+            settings.whatsapp_graph_url,
+            headers=_headers(),
+            json=payload,
+            timeout=30,
+        )
+    except Exception:
+        if incoming_message_id:
+            update_outbound_message(incoming_message_id, "unknown")
+        raise
+
     try:
         data = response.json()
     except ValueError:
         data = {"raw_response": response.text}
+
     if not response.ok:
+        if incoming_message_id:
+            update_outbound_message(incoming_message_id, "failed")
+
         log_outbound(to, "text", "failed", None, data)
         raise RuntimeError(f"WhatsApp HTTP {response.status_code}: {data}")
+
     messages = data.get("messages") or []
     message_id = messages[0].get("id") if messages else None
+
+    if incoming_message_id:
+        update_outbound_message(
+            incoming_message_id,
+            "accepted",
+            message_id,
+        )
+
     log_outbound(to, "text", "sent", message_id, data)
     return data
-
 def send_template_message(to: str, template_name: str,
                           language_code: str = "en_US",
                           body_parameters: list[str] | None = None) -> dict:

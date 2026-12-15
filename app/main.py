@@ -8,7 +8,13 @@ from fastapi.responses import PlainTextResponse
 
 from app.config import settings
 from app.database import (
-    init_db, mark_message_processed, get_stats, get_lead_by_phone
+    init_db,
+    claim_message_processing,
+    mark_message_completed,
+    mark_message_failed,
+    claim_outbound_message,
+    get_stats,
+    get_lead_by_phone,
 )
 from app.ai_agent import generate_reply
 from app.whatsapp import send_text_message
@@ -59,63 +65,137 @@ def verify_meta_signature(raw_body: bytes, signature: str | None) -> bool:
     ).hexdigest()
     return hmac.compare_digest(signature.split("=", 1)[1], expected)
 
+
 @app.post("/webhook")
 async def receive_webhook(request: Request):
     raw_body = await request.body()
     signature = request.headers.get("X-Hub-Signature-256")
+
     if not verify_meta_signature(raw_body, signature):
-        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid webhook signature"
+        )
 
     try:
         payload = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
 
-    # Acknowledge status updates and other non-message events without replying.
-    try:
-        for entry in payload.get("entry", []):
-            for change in entry.get("changes", []):
-                value = change.get("value", {})
-                for message in value.get("messages", []):
-                    message_id = message.get("id")
-                    phone = message.get("from")
-                    if not message_id or not phone:
-                        continue
-                    if not mark_message_processed(message_id, phone):
-                        continue
+    failed_messages = False
+    def send_reply_once(message_id: str, phone: str, text: str) -> bool:
+        claimed = claim_outbound_message(message_id, phone)
 
+        if not claimed:
+            logger.warning(
+                "Outbound reply already reserved for incoming message %s. "
+                "Skipping automatic resend.",
+                message_id,
+            )
+            return False
+
+        send_text_message(
+            phone,
+            text,
+            incoming_message_id=message_id,
+        )
+        return True
+
+    # Acknowledge status updates and other non-message events.
+    for entry in payload.get("entry", []):
+        for change in entry.get("changes", []):
+            value = change.get("value", {})
+
+            for message in value.get("messages", []):
+                message_id = message.get("id")
+                phone = message.get("from")
+
+                if not message_id or not phone:
+                    continue
+
+                # Claim the message. Duplicate or currently processing
+                # messages will be skipped.
+                try:
+                    claimed = claim_message_processing(message_id, phone)
+                except Exception:
+                    logger.exception("Could not claim message %s", message_id)
+                    failed_messages = True
+                    continue
+
+                if not claimed:
+                    logger.info("Skipping duplicate message: %s", message_id)
+                    continue
+
+                try:
                     message_type = message.get("type")
+
                     if message_type != "text":
-                        send_text_message(
+                        send_reply_once(
+                            message_id,
                             phone,
                             "Thanks for contacting us. I can currently understand text messages. "
                             "An admissions counsellor can help with anything else."
                         )
-                        continue
 
-                    incoming_text = message.get("text", {}).get("body", "").strip()
-                    if not incoming_text:
-                        continue
+                    else:
+                        incoming_text = (
+                            message.get("text", {}).get("body", "").strip()
+                        )
 
-                    if incoming_text.lower() in {"stop", "unsubscribe", "don't message", "do not message"}:
-                        # Stop handling future replies in your own application.
-                        # Also update the CRM/consent record in your production workflow.
-                        send_text_message(phone, "Understood. We will not send further messages.")
-                        continue
+                        if not incoming_text:
+                            mark_message_completed(message_id)
+                            continue
+
+                        if incoming_text.lower() in {
+                            "stop",
+                            "unsubscribe",
+                            "don't message",
+                            "do not message"
+                        }:
+                            send_reply_once(
+                                message_id,
+                                phone,
+                                "Understood. We will not send further messages."
+                            )
+
+                        else:
+                            try:
+                                answer = generate_reply(phone, incoming_text)
+                            except Exception:
+                                logger.exception("AI generation failed")
+                                answer = (
+                                    "Thanks for your message. I'm having trouble "
+                                    "responding right now. An admissions counsellor "
+                                    "will assist you shortly."
+                                )
+
+                            send_reply_once(message_id, phone, answer)
+
+                    # Mark completed only after the outgoing message succeeds.
+                    mark_message_completed(message_id)
+
+                except Exception:
+                    logger.exception(
+                        "Message processing or WhatsApp delivery failed: %s",
+                        message_id
+                    )
 
                     try:
-                        answer = generate_reply(phone, incoming_text)
+                        mark_message_failed(message_id)
                     except Exception:
-                        logger.exception("AI generation failed")
-                        answer = (
-                            "Thanks for your message. I'm having trouble responding right now. "
-                            "An admissions counsellor will assist you shortly."
+                        logger.exception(
+                            "Could not mark message as failed: %s",
+                            message_id
                         )
-                    send_text_message(phone, answer)
-    except Exception:
-        # Return success to Meta for already accepted webhook payloads only if processed;
-        # failures are logged so they can be investigated.
-        logger.exception("Webhook processing error")
-        raise HTTPException(status_code=500, detail="Webhook processing failed")
+
+                    failed_messages = True
+
+    # Ask Meta to retry if any message failed.
+    # Already completed messages will be skipped on the retry.
+    if failed_messages:
+        raise HTTPException(
+            status_code=500,
+            detail="One or more messages failed and can be retried"
+        )
 
     return {"status": "received"}
