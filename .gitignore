@@ -1,0 +1,18 @@
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Virtual environment
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# SQLite database
+data/*.db
+
+# Logs
+*.log
